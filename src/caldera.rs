@@ -50,6 +50,11 @@ const ADD_BATCH: usize = 100;
 const POLL: Duration = Duration::from_secs(1);
 const POLL_OFFLINE: Duration = Duration::from_secs(5);
 const QUEUE_EVERY: Duration = Duration::from_secs(5);
+/// After a skip, how often and how many times to check it took, and how
+/// much of the queue Caldera loads when it didn't.
+const JUMP_CHECK: Duration = Duration::from_millis(150);
+const JUMP_CHECKS: usize = 8;
+const JUMP_WINDOW: usize = 100;
 
 /// Which player notmpc's transport keys, header and adds act on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -262,8 +267,9 @@ impl Link {
     }
 
     /// Adds Plex tracks to Caldera's queue (`at` the end or next), or
-    /// starts a new queue with them if Caldera has none. Returns the new
-    /// entries' ids, in order.
+    /// starts a new queue with them if Caldera has none. If it's stopped
+    /// (or `play`), the first new one starts. Returns the new entries' ids,
+    /// in order.
     pub fn add(&self, root: &str, keys: &[String], at: Where, play: bool) -> Result<Vec<u32>> {
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         if keys.is_empty() {
@@ -271,9 +277,12 @@ impl Link {
         }
         let machine = self.machine_id()?;
         let tl = self.timeline()?;
-        let Some(qid) = tl.queue.filter(|_| tl.state != State::Stop) else {
+        // Only a missing queue is replaced: "stopped" also shows briefly
+        // between songs, and must not cost the queue.
+        let Some(qid) = tl.queue else {
             return self.start(root, &machine, &keys);
         };
+        let play = play || tl.state == State::Stop;
         let before: Vec<u32> = self.queue(qid, root)?.iter().filter_map(|i| i.song.id).collect();
         let batches: Vec<&[&str]> = keys.chunks(ADD_BATCH).collect();
         // `next` inserts right after the current song, so later batches go first.
@@ -302,7 +311,7 @@ impl Link {
         self.command("playback/refreshPlayQueue", &[("playQueueID", qid.to_string())])?;
         if play && let Some(&first) = fresh.first() {
             let key = after.iter().find(|i| i.song.id == Some(first)).map(|i| i.rating_key.clone());
-            self.jump(first, key.as_deref().unwrap_or_default())?;
+            self.jump(qid, first, key.as_deref().unwrap_or_default())?;
         }
         Ok(fresh)
     }
@@ -323,19 +332,7 @@ impl Link {
         }
         let items = self.queue(qid, root)?;
         let first = items.first().ok_or_else(|| anyhow!("the new play queue is empty"))?;
-        self.command(
-            "playback/playMedia",
-            &[
-                ("key", format!("/library/metadata/{}", first.rating_key)),
-                ("offset", "0".into()),
-                ("machineIdentifier", machine.to_owned()),
-                ("address", self.pms.host.clone()),
-                ("port", self.pms.port.to_string()),
-                ("protocol", "http".into()),
-                ("containerKey", format!("/playQueues/{qid}?own=1")),
-                ("token", self.token.clone()),
-            ],
-        )?;
+        self.play_media(machine, qid, &format!("/library/metadata/{}", first.rating_key), None)?;
         Ok(items.iter().filter_map(|i| i.song.id).collect())
     }
 
@@ -366,11 +363,44 @@ impl Link {
         self.command("playback/refreshPlayQueue", &[("playQueueID", qid.to_string())])
     }
 
-    /// Plays queue entry `id` (Plex track `rating_key`).
-    pub fn jump(&self, id: u32, rating_key: &str) -> Result<()> {
+    /// Plays entry `id` (Plex track `rating_key`) of queue `qid`.
+    ///
+    /// Caldera loads only a window of a long queue (Plex's default, ~25
+    /// entries) and ignores a skip to an entry outside it. So when the
+    /// skip doesn't take, the queue is started again at that entry, from a
+    /// window centred on it.
+    pub fn jump(&self, qid: u64, id: u32, rating_key: &str) -> Result<()> {
+        let key = format!("/library/metadata/{rating_key}");
+        self.command("playback/skipTo", &[("key", key.clone()), ("playQueueItemID", id.to_string())])?;
+        for _ in 0..JUMP_CHECKS {
+            thread::sleep(JUMP_CHECK);
+            if self.timeline()?.item == Some(id) {
+                return Ok(());
+            }
+        }
+        let machine = self.machine_id()?;
+        self.play_media(&machine, qid, &key, Some(id))
+    }
+
+    /// Has Caldera play queue `qid` from track `key`; `center` picks the
+    /// part of the queue it loads (the entry to start from).
+    fn play_media(&self, machine: &str, qid: u64, key: &str, center: Option<u32>) -> Result<()> {
+        let mut container = format!("/playQueues/{qid}?own=1");
+        if let Some(c) = center {
+            container.push_str(&format!("&window={JUMP_WINDOW}&center={c}"));
+        }
         self.command(
-            "playback/skipTo",
-            &[("key", format!("/library/metadata/{rating_key}")), ("playQueueItemID", id.to_string())],
+            "playback/playMedia",
+            &[
+                ("key", key.to_owned()),
+                ("offset", "0".into()),
+                ("machineIdentifier", machine.to_owned()),
+                ("address", self.pms.host.clone()),
+                ("port", self.pms.port.to_string()),
+                ("protocol", "http".into()),
+                ("containerKey", container),
+                ("token", self.token.clone()),
+            ],
         )
     }
 

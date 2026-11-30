@@ -1376,7 +1376,7 @@ impl<'nc> App<'nc> {
         self.caldera_run(|c| {
             let Some(id) = c.queue.selected_first_song().and_then(|q| c.queue.songs[q].id) else { return Ok(None) };
             let key = c.rating_key(id).unwrap_or_default().to_owned();
-            c.link.jump(id, &key)?;
+            c.link.jump(c.queue_id()?, id, &key)?;
             Ok(None)
         });
     }
