@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::app::{App, Hit, List, Mode, Prompt, TABS, Tab, Target};
+use crate::app::{App, Hit, List, Mode, Prompt, Tab, Target};
 use crate::art::Rect;
 use crate::browser::Entry;
 use crate::config::{ProgressBar, Style, Theme, VisualizerStyle};
@@ -195,8 +195,17 @@ impl App<'_> {
         if self.tab != Tab::Directories {
             self.preview_art.show(None)?;
         }
+        if self.tab != Tab::Caldera
+            && let Some(c) = self.caldera.as_mut()
+        {
+            c.art.show(None)?;
+        }
         match self.tab {
-            Tab::Queue => self.draw_queue_tab(&mut p, body)?,
+            Tab::Queue => self.draw_queue_tab(&mut p, body, List::Queue)?,
+            Tab::Caldera => {
+                self.art.show(None)?;
+                self.draw_queue_tab(&mut p, body, List::Caldera)?;
+            }
             Tab::Directories => {
                 self.art.show(None)?;
                 self.draw_directories(&mut p, body)?;
@@ -476,7 +485,7 @@ impl App<'_> {
     /// The title and artist / album, centred in the `rows` above the bar.
     fn draw_header(&self, p: &mut Plane, cols: u32, rows: u32) {
         let t = &self.cfg.theme;
-        let s = &self.status;
+        let s = self.hud_status();
         let top = (rows - HEADER_TEXT_ROWS) / 2;
 
         // title   (Updating…)
@@ -487,14 +496,14 @@ impl App<'_> {
             right0.push(("Updating…".into(), t.volume));
         }
 
-        let center0 = match &self.song {
+        let center0 = match self.hud_song() {
             Some((_, m)) => vec![(m.title.clone(), italic_if(t.title, m.inferred))],
             None => vec![("No Song".into(), t.title)],
         };
         draw_three(p, top, cols, &left0, &center0, &right0);
 
         // artist  album (the time and format are on the tab row)
-        let center1 = match &self.song {
+        let center1 = match self.hud_song() {
             Some((_, m)) => vec![
                 (m.artist.clone(), italic_if(t.artist, m.inferred)),
                 ("  ".into(), t.text),
@@ -509,13 +518,12 @@ impl App<'_> {
     /// `elapsed / total (bitrate, format)` at most `max` cells wide: when
     /// narrow the bitrate goes first, then the format.
     fn track_info(&self, max: usize) -> String {
-        let s = &self.status;
+        let s = self.hud_status();
         let time = format!("{} / {}", fmt_time(self.elapsed()), fmt_time(s.duration));
         let bitrate = s.bitrate.map(|b| format!("{b} kbps"));
         let format = s.audio.as_ref().map(|a| {
             let codec = self
-                .song
-                .as_ref()
+                .hud_song()
                 .and_then(|(song, _)| song.file.rsplit_once('.'))
                 .map(|(_, ext)| ext.to_ascii_uppercase());
             match codec {
@@ -538,14 +546,16 @@ impl App<'_> {
     fn draw_modes(&self, p: &mut Plane, y: u32, end: u32) -> u32 {
         const GAP: u32 = 2;
         let t = &self.cfg.theme;
-        let s = &self.status;
+        let s = self.hud_status();
+        // following the highlight is MPD's queue only
+        let follow_on = self.follow && self.active_caldera().is_none();
         let [repeat, random, consume, single, follow] = &t.mode_symbols;
         let modes = [
             (repeat, s.repeat, Mode::Repeat),
             (random, s.random, Mode::Random),
             (consume, s.consume, Mode::Consume),
             (single, s.single, Mode::Single),
-            (follow, self.follow, Mode::Follow),
+            (follow, follow_on, Mode::Follow),
         ];
         let width: u32 = modes.iter().map(|(m, ..)| nc::width(m) as u32).sum::<u32>() + GAP * 4;
         let mut x = end.saturating_sub(width);
@@ -568,7 +578,7 @@ impl App<'_> {
             track: rgb(t.dim, 0x7f7f7f),
             thumb: rgb(t.progress_thumb, 0x00cdcd),
         };
-        let s = &self.status;
+        let s = self.hud_status();
         let stopped = s.state == State::Stop || s.duration.is_zero();
         // whole seconds, so the image changes at most once a second
         let frac = if stopped { 0.0 } else { self.elapsed().as_secs() as f32 / s.duration.as_secs_f32() };
@@ -589,7 +599,7 @@ impl App<'_> {
     /// tall tick. Moves in whole seconds, so at most a cell or two change.
     fn draw_braille_bar(&self, p: &mut Plane, y: u32, cols: u32) {
         let t = &self.cfg.theme;
-        let s = &self.status;
+        let s = self.hud_status();
         let stopped = s.state == State::Stop || s.duration.is_zero();
         let units = cols * 2;
         let head = if stopped {
@@ -636,12 +646,10 @@ impl App<'_> {
         let [start, elapsed, thumb, track, end] = &t.progress_symbols;
         let (ws, we, wt) = (nc::width(start) as u32, nc::width(end) as u32, nc::width(thumb) as u32);
         let inner = cols.saturating_sub(ws + we);
-        let d = self.status.duration.as_secs_f64();
-        let frac = if d > 0.0 && self.status.state != State::Stop {
-            (self.elapsed().as_secs_f64() / d).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let s = self.hud_status();
+        let d = s.duration.as_secs_f64();
+        let frac =
+            if d > 0.0 && s.state != State::Stop { (self.elapsed().as_secs_f64() / d).clamp(0.0, 1.0) } else { 0.0 };
         let filled = ((inner.saturating_sub(wt)) as f64 * frac).round() as u32;
 
         self.hit(y, ws, inner, Target::Progress);
@@ -651,7 +659,7 @@ impl App<'_> {
             sym.repeat((cells / w) as usize)
         };
         x = put(p, y, x, &repeat(elapsed, filled), t.progress_elapsed);
-        if self.status.state != State::Stop {
+        if s.state != State::Stop {
             x = put(p, y, x, thumb, t.progress_thumb);
         }
         // A blank remaining-track symbol leaves the cells empty so the
@@ -666,51 +674,67 @@ impl App<'_> {
         let t = &self.cfg.theme;
         const PAD: &str = "   ";
         const GAP: u32 = 2;
-        let labels: Vec<String> = TABS.iter().map(|(_, l)| format!("{PAD}{l}{PAD}")).collect();
+        let tabs = self.tabs();
+        let labels: Vec<String> = tabs.iter().map(|(_, l)| format!("{PAD}{l}{PAD}")).collect();
         let total: u32 = labels.iter().map(|l| nc::width(l) as u32).sum::<u32>() + GAP * (labels.len() as u32 - 1);
         let mut x = cols.saturating_sub(total) / 2;
         // the track's time and format, left of the tabs
         let info = self.track_info(x.saturating_sub(2) as usize);
         put(p, y, 0, &info, t.text);
-        for ((tab, _), label) in TABS.iter().zip(&labels) {
+        for ((tab, _), label) in tabs.iter().zip(&labels) {
             let st = if *tab == self.tab { t.tab_active } else { t.tab_inactive };
             let end = put(p, y, x, label, st);
             self.hit(y, x, end - x, Target::Tab(*tab));
             x = end + GAP;
         }
         // the queue's fold-all button, at the far right
-        let q = &self.queue;
-        if self.tab == Tab::Queue && q.grouping && !q.groups.is_empty() {
+        let kind = match self.tab {
+            Tab::Queue => Some(List::Queue),
+            Tab::Caldera => Some(List::Caldera),
+            _ => None,
+        };
+        let Some(kind) = kind else { return };
+        let q = self.list(kind);
+        if q.grouping && !q.groups.is_empty() {
             let all = q.groups.iter().all(|g| q.collapsed.contains(&g.key));
             let label = if all { "▾ expand all " } else { "▸ collapse all " };
             let w = nc::width(label) as u32;
             if x + w < cols {
                 put(p, y, cols - w, label, t.dim);
-                self.hit(y, cols - w, w, Target::FoldAll);
+                self.hit(y, cols - w, w, Target::FoldAll(kind));
             }
         }
     }
 
-    fn draw_queue_tab(&mut self, p: &mut Plane, body: Rect) -> Result<()> {
+    /// A queue with its playing song's cover: MPD's, or Caldera's.
+    fn draw_queue_tab(&mut self, p: &mut Plane, body: Rect, kind: List) -> Result<()> {
         // Wide enough for a square cover to fill the height, up to the
         // configured share of the width.
         let (ch, cw) = self.nc.cell_px().unwrap_or((20, 10));
         let square = (body.rows * ch).div_ceil(cw);
         let art_cols = if body.cols >= MIN_ART_COLS { square.min(body.cols * self.cfg.art_width / 100) } else { 0 };
+        let overlay = self.overlay.is_some();
+        let cover = match kind {
+            List::Caldera => match self.caldera.as_mut() {
+                Some(c) => &mut c.art,
+                None => return Ok(()),
+            },
+            _ => &mut self.art,
+        };
         if art_cols > 0 {
             let art = Rect { y: body.y, x: 0, rows: body.rows, cols: art_cols };
-            if self.art.has_image() && self.overlay.is_none() {
-                self.art.show(Some(art))?;
+            if cover.has_image() && !overlay {
+                cover.show(Some(art))?;
             } else {
-                self.art.show(None)?;
+                cover.show(None)?;
                 let dim = self.cfg.theme.dim;
                 put_centered(p, art.y + art.rows / 2, art.x, art.cols, "♪ no cover", dim);
             }
         } else {
-            self.art.show(None)?;
+            cover.show(None)?;
         }
         let x = if art_cols > 0 { art_cols + 1 } else { 0 };
-        self.draw_song_list(p, Rect { y: body.y, x, rows: body.rows, cols: body.cols - x }, List::Queue);
+        self.draw_song_list(p, Rect { y: body.y, x, rows: body.rows, cols: body.cols - x }, kind);
         Ok(())
     }
 
@@ -851,8 +875,17 @@ impl App<'_> {
         let h = area.rows as usize;
         self.list_height = h;
         if self.list(kind).is_empty() {
-            if kind == List::Queue {
-                put_centered(p, area.y + area.rows / 2, area.x, area.cols, "Queue is empty", t.dim);
+            let why = match kind {
+                List::Queue => Some("Queue is empty".to_owned()),
+                List::Caldera => self.caldera.as_ref().map(|c| match &c.offline {
+                    Some(_) => "Caldera unreachable".to_owned(),
+                    None if !c.seen => "Connecting to Caldera…".to_owned(),
+                    None => "Caldera's queue is empty".to_owned(),
+                }),
+                List::Search => None,
+            };
+            if let Some(why) = why {
+                put_centered(p, area.y + area.rows / 2, area.x, area.cols, &why, t.dim);
             }
             return;
         }
@@ -884,7 +917,7 @@ impl App<'_> {
             let row = q.rows[line];
             let y = area.y + (line - scroll) as u32;
             let browse = line == q.sel;
-            let primary = kind == List::Queue && self.is_primary(row);
+            let primary = kind != List::Search && self.is_primary(kind, row);
             let fill = if primary {
                 Some(t.cursor)
             } else if browse {
@@ -917,6 +950,8 @@ impl App<'_> {
         match kind {
             List::Queue => &self.queue,
             List::Search => &self.search.results,
+            // (the Caldera tab only exists with Caldera)
+            List::Caldera => self.caldera.as_ref().map_or(&self.queue, |c| &c.queue),
         }
     }
 
@@ -924,6 +959,18 @@ impl App<'_> {
         match kind {
             List::Queue => &mut self.queue,
             List::Search => &mut self.search.results,
+            List::Caldera => match self.caldera.as_mut() {
+                Some(c) => &mut c.queue,
+                None => &mut self.queue,
+            },
+        }
+    }
+
+    /// The playing and next queue ids of a list's player.
+    fn playing_ids(&self, kind: List) -> (Option<u32>, Option<u32>) {
+        match (kind, &self.caldera) {
+            (List::Caldera, Some(c)) => (c.status.song_id, c.status.next_id),
+            _ => (self.status.song_id, self.status.next_id),
         }
     }
 
@@ -932,16 +979,18 @@ impl App<'_> {
     fn is_playing_song(&self, kind: List, i: usize) -> bool {
         let s = &self.list(kind).songs[i];
         match kind {
-            List::Queue => s.id.is_some() && s.id == self.status.song_id,
-            List::Search => self.song.as_ref().is_some_and(|(cur, _)| cur.file == s.file),
+            List::Queue | List::Caldera => s.id.is_some() && s.id == self.playing_ids(kind).0,
+            List::Search => self.hud_song().is_some_and(|(cur, _)| cur.file == s.file),
         }
     }
 
     /// Whether `row` shows the highlight: the highlighted song, or the
     /// collapsed album containing it.
-    fn is_primary(&self, row: Row) -> bool {
-        let q = &self.queue;
-        let Some(id) = self.primary else { return false };
+    /// In Caldera's queue, the playing song.
+    fn is_primary(&self, kind: List, row: Row) -> bool {
+        let q = self.list(kind);
+        let id = if kind == List::Caldera { self.playing_ids(kind).0 } else { self.primary };
+        let Some(id) = id else { return false };
         match row {
             Row::Song(i) => q.songs[i].id == Some(id),
             Row::Group(g) => {
@@ -1010,7 +1059,7 @@ impl App<'_> {
         let song = &q.songs[i];
         let m = &q.metas[i];
         let current = self.is_playing_song(kind, i);
-        let next = kind == List::Queue && !current && song.id.is_some() && song.id == self.status.next_id;
+        let next = kind != List::Search && !current && song.id.is_some() && song.id == self.playing_ids(kind).1;
         let marked = song.id.is_some_and(|id| q.marked.contains(&id));
 
         // The highlight and current-song styles override the column styles.
@@ -1083,25 +1132,32 @@ impl App<'_> {
             };
             return;
         }
-        let q = &self.queue;
+        let q = self.hud_queue();
+        let s = self.hud_status();
         let n = q.songs.len();
         let total: Duration = q.songs.iter().map(|s| s.duration).sum();
         // [state]  N songs · total · left, ending 3 cells before the modes;
         // when narrow, the last piece goes first, the state last of all
         let mut parts = vec![format!("{n} song{}", if n == 1 { "" } else { "s" }), fmt_time(total)];
-        if let Some(pos) = self.current_pos().filter(|_| self.status.state != State::Stop) {
+        if let Some(pos) = self.hud_current_pos().filter(|_| s.state != State::Stop) {
             let after: Duration = q.order[q.display_of[pos] + 1..].iter().map(|&i| q.songs[i].duration).sum();
             // whole seconds, so it ticks with the header clock
-            let left = after + self.status.duration.saturating_sub(Duration::from_secs(self.elapsed().as_secs()));
+            let left = after + s.duration.saturating_sub(Duration::from_secs(self.elapsed().as_secs()));
             parts.push(format!("{} left", fmt_time(left)));
         }
         let modes_x = self.draw_modes(p, y, cols.saturating_sub(1));
-        let mut state = Some(match self.status.state {
-            _ if self.offline.is_some() => "[Offline]",
-            State::Play => "[Playing]",
-            State::Pause => "[Paused]",
-            State::Stop => "[Stopped]",
-        });
+        let word = match s.state {
+            _ if self.hud_offline().is_some() => "Offline",
+            State::Play => "Playing",
+            State::Pause => "Paused",
+            State::Stop => "Stopped",
+        };
+        // with Caldera, which player this is
+        let state = match &self.caldera {
+            Some(_) => format!("[{} · {word}]", self.player.name()),
+            None => format!("[{word}]"),
+        };
+        let mut state = Some(state.as_str());
         let (text, state) = loop {
             let text = if parts.is_empty() { String::new() } else { parts.join(" · ") + "   " };
             let state_w = state.map_or(0, |s| nc::width(s) + if parts.is_empty() { 3 } else { 2 });
@@ -1124,22 +1180,29 @@ impl App<'_> {
 
         let max = cols.saturating_sub(rw + 2);
         let next_song = || {
-            let id = self.status.next_id?;
+            let id = s.next_id?;
             let i = q.pos_of_id(id)?;
             let m = &q.metas[i];
             Some(m.title.clone() + if m.artist.is_empty() { "" } else { " — " } + &m.artist)
         };
-        let segs: Segs = if let Some(why) = &self.offline {
-            vec![(format!("MPD unreachable, retrying… ({why})"), t.current)]
+        // marks belong to the list on screen
+        let marked = match (self.tab, &self.caldera) {
+            (Tab::Caldera, Some(c)) => c.queue.marked.len(),
+            _ => self.queue.marked.len(),
+        };
+        let segs: Segs = if let Some((name, why)) = self.hud_offline() {
+            vec![(format!("{name} unreachable, retrying… ({why})"), t.current)]
         } else if let Some(Prompt::ClearQueue) = self.prompt {
             vec![("Clear the whole queue? (y/N)".to_owned(), t.current)]
+        } else if let Some(Prompt::ClearCaldera) = self.prompt {
+            vec![("Clear Caldera's queue (the playing song stays)? (y/N)".to_owned(), t.current)]
         } else if !self.pending.is_empty() {
             vec![(format!("{}…", self.pending.iter().map(key_name).collect::<String>()), t.group_header)]
         } else if let Some(m) = self.current_message() {
             vec![(m.to_owned(), t.text)]
-        } else if !q.marked.is_empty() {
-            vec![(format!("{} selected", q.marked.len()), t.group_header)]
-        } else if let Some(next) = next_song().filter(|_| self.status.state != State::Stop && max >= 16) {
+        } else if marked > 0 {
+            vec![(format!("{marked} selected"), t.group_header)]
+        } else if let Some(next) = next_song().filter(|_| s.state != State::Stop && max >= 16) {
             // the label stays put; the song scrolls when it's cut
             const LABEL: &str = "next: ";
             let x = put(p, y, 1, LABEL, t.dim);
@@ -1214,7 +1277,7 @@ impl App<'_> {
         sel_style: Style,
     ) {
         let t = &self.cfg.theme;
-        let playing = self.song.as_ref().map(|(s, _)| s.file.as_str());
+        let playing = self.hud_song().map(|(s, _)| s.file.as_str());
         for (i, e) in entries.iter().enumerate().skip(scroll).take(area.rows as usize) {
             let y = area.y + (i - scroll) as u32;
             self.hit(y, area.x, area.cols, Target::Entry(col, i));

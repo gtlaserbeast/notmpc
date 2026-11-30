@@ -4,9 +4,11 @@
 mod app;
 mod art;
 mod browser;
+mod caldera;
 mod cli;
 mod config;
 mod enqueue;
+mod http;
 mod keys;
 mod kitty;
 mod marquee;

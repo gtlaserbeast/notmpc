@@ -46,6 +46,9 @@ pub enum Action {
     /// notmpc: nudge the visualizer's delay to match the speakers.
     VisualizerDelayDown,
     VisualizerDelayUp,
+    /// notmpc: switch the transport keys, header and adds between MPD and
+    /// Caldera (with `[caldera]` enabled).
+    ToggleTarget,
     // navigation
     Up,
     Down,
@@ -155,6 +158,7 @@ impl FromStr for Action {
             "ToggleVisualizer" => ToggleVisualizer,
             "VisualizerDelayDown" => VisualizerDelayDown,
             "VisualizerDelayUp" => VisualizerDelayUp,
+            "ToggleTarget" => ToggleTarget,
             "AddRandom" => AddRandom,
             "CommandMode" => CommandMode,
             "Up" => Up,
@@ -340,6 +344,18 @@ impl Keymap {
         if prefix { Lookup::Prefix } else { Lookup::None }
     }
 
+    /// Removes every binding to the Caldera tab and the player switch.
+    pub fn drop_caldera(&mut self) {
+        let caldera = |a: &Action| match a {
+            Action::ToggleTarget => true,
+            Action::SwitchToTab(t) => t.eq_ignore_ascii_case("caldera"),
+            _ => false,
+        };
+        for m in [&mut self.global, &mut self.navigation, &mut self.queue] {
+            m.retain(|_, a| !caldera(a));
+        }
+    }
+
     /// Overlays `section`'s bindings from the config file.
     /// Adds `entries` to `section`, skipping any that don't parse; returns
     /// those, each as (where, what was wrong).
@@ -404,6 +420,9 @@ const DEFAULTS: &[(&str, &[(&str, &str)])] = &[
             ("V", "ToggleVisualizer"),
             ("[", "VisualizerDelayDown"),
             ("]", "VisualizerDelayUp"),
+            // notmpc, with [caldera] enabled (dropped otherwise)
+            ("5", r#"SwitchToTab("Caldera")"#),
+            ("T", "ToggleTarget"),
         ],
     ),
     (

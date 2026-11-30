@@ -138,6 +138,8 @@ pub struct State {
     /// The Visualizer tab's mode (its name) and colour source.
     pub scene: Option<String>,
     pub scene_cover_colors: Option<bool>,
+    /// Which player the transport keys and adds act on: "mpd" or "caldera".
+    pub target: Option<String>,
 }
 
 impl State {
@@ -261,6 +263,39 @@ impl VisualizerMirror {
     }
 }
 
+/// `[caldera]`: also drive the Caldera music app (Android TV, playing from
+/// a Plex server) from notmpc: a Caldera tab, and a key that switches
+/// which player the transport keys and adds act on. Off by default.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CalderaConfig {
+    pub enabled: bool,
+    /// The device running Caldera (its Plex Companion server, port 32500).
+    pub host: String,
+    /// The Plex server, `http://host:32400`.
+    pub pms: String,
+    /// A file holding the Plex token.
+    pub token_file: String,
+    /// The Plex music library's section id (default: the first one).
+    pub section: Option<u32>,
+    /// Where Plex reads the library that mirrors MPD's music directory
+    /// (default: the library's folder, when it has one).
+    pub music_root: Option<String>,
+}
+
+impl Default for CalderaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            pms: String::new(),
+            token_file: "~/.config/caldera/plex-token".into(),
+            section: None,
+            music_root: None,
+        }
+    }
+}
+
 /// What was wrong in a config: (the entry, why).
 type Problem = (String, String);
 
@@ -320,6 +355,7 @@ pub struct Config {
     pub marquee_speed: u32,
     /// How many times it scrolls round before stopping at `…`.
     pub marquee_count: MarqueeCount,
+    pub caldera: CalderaConfig,
     /// The defaults with `[keys.*]` merged in (see `parse`).
     #[serde(skip)]
     pub keys: Keymap,
@@ -350,6 +386,7 @@ impl Default for Config {
             visualizer_delay_ms: 150,
             marquee_speed: 8,
             marquee_count: MarqueeCount(Some(1)),
+            caldera: CalderaConfig::default(),
             keys: Keymap::defaults(),
             theme: Theme::default(),
         }
@@ -489,6 +526,15 @@ impl Config {
                 }
             }
             Some(_) => problems.push(("theme".into(), "expected a [theme] table".into())),
+        }
+        let c = &mut cfg.caldera;
+        if c.enabled && (c.host.trim().is_empty() || c.pms.trim().is_empty()) {
+            problems.push(("[caldera]".into(), "needs host and pms; left off".into()));
+            c.enabled = false;
+        }
+        // Without Caldera nothing about it shows: no tab, no player switch.
+        if !cfg.caldera.enabled {
+            cfg.keys.drop_caldera();
         }
         Ok((cfg, problems))
     }
@@ -741,6 +787,25 @@ mod tests {
             problems_note(&[p("a", "bad"), p("[theme] c", "worse")]).unwrap(),
             "config.toml: defaults used for a, [theme] c. a: bad; [theme] c: worse"
         );
+    }
+
+    #[test]
+    fn caldera_is_off_unless_configured() {
+        use crate::keys::{Action, Ctx, Lookup};
+        let off = strict("").unwrap();
+        assert!(!off.caldera.enabled);
+        let t = parse_seq("T").unwrap();
+        assert!(matches!(off.keys.lookup(Ctx::Global, &t), Lookup::None), "no player switch");
+        assert!(matches!(off.keys.lookup(Ctx::Global, &parse_seq("5").unwrap()), Lookup::None), "no tab key");
+        let on = strict("[caldera]\nenabled = true\nhost = \"10.0.0.5\"\npms = \"http://10.0.0.2:32400\"\n").unwrap();
+        assert!(on.caldera.enabled);
+        assert!(matches!(on.keys.lookup(Ctx::Global, &t), Lookup::Action(Action::ToggleTarget)));
+        assert_eq!(on.caldera.token_file, "~/.config/caldera/plex-token");
+        let (half, problems) = Config::parse("[caldera]\nenabled = true\nhost = \"10.0.0.5\"\n").unwrap();
+        assert!(!half.caldera.enabled);
+        assert!(listed(&problems).contains("[caldera]: needs host and pms"), "{problems:?}");
+        let (_, problems) = Config::parse("[caldera]\nenabled = true\nport = 1\n").unwrap();
+        assert!(listed(&problems).contains("caldera:"), "unknown keys are reported: {problems:?}");
     }
 
     #[test]

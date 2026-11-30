@@ -225,7 +225,9 @@ embedded picture, or the folder's `cover.*`, as is (usually JPEG or PNG);
 it exits 2 when there's no cover and 3 when nothing is playing.
 `next`, `prev`, `toggle` and `clear` are there for key bindings in other
 programs (yazi, a compositor) without needing `mpc`; for volume, seeking
-and the rest, `mpc` still does the job.
+and the rest, `mpc` still does the job. With [Caldera](#caldera) enabled
+they act on the active player (`notmpc target [mpd|caldera]` shows or sets
+it), as do `add` and `insert` below.
 
 ## Queueing from a file manager
 
@@ -243,6 +245,41 @@ song starts. For yazi:
 
 If playback-follows-cursor has moved the playing song when an insert
 arrives, the insert wins: the new songs play next.
+
+## Caldera
+
+notmpc can also drive [Caldera](https://play.google.com/store/apps/details?id=com.calderamusic.tv),
+a Plex music player for Android TV (e.g. an NVIDIA SHIELD feeding a DAC),
+when the Plex library is a copy of MPD's music directory. It's off by
+default; with it off, nothing below appears.
+
+    [caldera]
+    enabled = true
+    host = "192.168.1.50"               # the device running Caldera
+    pms = "http://192.168.1.10:32400"   # the Plex server
+    # token_file = "~/.config/caldera/plex-token"   # your Plex token (the default)
+
+- **Caldera tab** (5): Caldera's queue, grouped and folded like the Queue
+  tab, with the playing song's cover. The queue keys work on it: Enter
+  plays a song, `d` removes, `K`/`J` move, `t` plays next, `D` clears all
+  but the playing song, `X` shuffles.
+- **`T` switches the player** the transport keys (`p`, `>`, `<`, `f`/`b`,
+  `z` repeat, `v` repeat one, `x` shuffle), the header and the footer act
+  on, and where Directories and Search add songs (`a`, `t`, Enter) and
+  `notmpc add`/`insert` send them. The footer shows which:
+  `[Caldera · Playing]`. It's remembered across restarts.
+
+Songs are found in Plex by file path: Plex's path minus its library folder
+must be the song's MPD path. notmpc keeps a path → Plex track index in
+`~/.cache/notmpc/plex-index.tsv`, built on first use (a few seconds for
+~20k tracks) and topped up with what Plex added since; a song Plex hasn't
+scanned yet is reported as "not in Plex". Covers come from MPD (the same
+files). Caldera's own volume is left alone: keep it at 100% and use the
+amplifier.
+
+It talks plain HTTP to Plex and to Caldera's Plex Companion server (port
+32500), polling once a second, so a missing player only shows as
+"Caldera unreachable" in the footer.
 
 ## Configuration
 

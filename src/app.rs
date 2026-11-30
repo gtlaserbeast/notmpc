@@ -9,6 +9,7 @@ use anyhow::Result;
 
 use crate::art::Art;
 use crate::browser::{Browser, Entry};
+use crate::caldera::{Caldera, Link, Player};
 use crate::config::{Config, ProgressBar};
 use crate::enqueue::{self, Item, Where};
 use crate::keys::{Action, Ctx, Lookup};
@@ -43,13 +44,16 @@ pub enum Tab {
     Directories,
     Search,
     Visualizer,
+    /// With `[caldera]` enabled: the Caldera player's queue.
+    Caldera,
 }
 
-pub const TABS: [(Tab, &str); 4] = [
+const TABS: [(Tab, &str); 5] = [
     (Tab::Queue, "Queue"),
     (Tab::Directories, "Directories"),
     (Tab::Search, "Search"),
     (Tab::Visualizer, "Visualizer"),
+    (Tab::Caldera, "Caldera"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +70,7 @@ pub enum Mode {
 pub enum List {
     Queue,
     Search,
+    Caldera,
 }
 
 /// What's under a clickable region.
@@ -80,8 +85,8 @@ pub enum Target {
     Caret(List, usize),
     /// The Search tab's query line.
     SearchInput,
-    /// The queue's collapse-all / expand-all button.
-    FoldAll,
+    /// A queue's collapse-all / expand-all button.
+    FoldAll(List),
     /// An overlay panel, and one of its lines.
     OverlayPanel,
     OverlayLine(usize),
@@ -104,6 +109,7 @@ pub struct Hit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prompt {
     ClearQueue,
+    ClearCaldera,
 }
 
 pub struct App<'nc> {
@@ -162,6 +168,10 @@ pub struct App<'nc> {
     /// The Visualizer tab's picture, and where it goes.
     pub(crate) scene: Scene<'nc>,
     pub(crate) scene_area: Option<crate::art::Rect>,
+    /// With `[caldera]` enabled (and reachable config): the Caldera player.
+    pub(crate) caldera: Option<Caldera<'nc>>,
+    /// Which player the transport keys, header and adds act on.
+    pub(crate) player: Player,
 }
 
 impl<'nc> App<'nc> {
@@ -172,6 +182,18 @@ impl<'nc> App<'nc> {
         let state = crate::config::State::load();
         let scene_mode = state.scene.as_deref().and_then(SceneMode::from_name).unwrap_or(SceneMode::Spectrum);
         let scene = Scene::new(nc, scene_mode, state.scene_cover_colors.unwrap_or(false));
+        let (caldera, caldera_err) = match cfg.caldera.enabled.then(|| Link::new(&cfg.caldera)) {
+            Some(Ok(link)) => {
+                let art = Art::new(nc, crate::art::MAX_PX, art_style);
+                (Some(Caldera::new(link, cfg.group_by_album, art)), None)
+            }
+            Some(Err(e)) => (None, Some(format!("Caldera off: {e:#}"))),
+            None => (None, None),
+        };
+        let player = match state.target.as_deref().and_then(Player::from_name) {
+            Some(p) if caldera.is_some() => p,
+            _ => Player::Mpd,
+        };
         let mut app = Self {
             nc,
             scene,
@@ -208,7 +230,12 @@ impl<'nc> App<'nc> {
             viz_plane: None,
             viz_bars: Bars::default(),
             viz_shown: Vec::new(),
+            caldera,
+            player,
         };
+        if let Some(e) = caldera_err {
+            app.say_until_key(e);
+        }
         if app.cfg.visualizer {
             app.viz_on = true;
             app.listen();
@@ -224,12 +251,61 @@ impl<'nc> App<'nc> {
         self.status.state == State::Play && self.offline.is_none()
     }
 
+    /// The tabs shown: Caldera's only when it's enabled.
+    pub fn tabs(&self) -> Vec<(Tab, &'static str)> {
+        TABS.iter().copied().filter(|(t, _)| *t != Tab::Caldera || self.caldera.is_some()).collect()
+    }
+
+    /// Caldera, when it's the player the keys and header act on.
+    pub(crate) fn active_caldera(&self) -> Option<&Caldera<'nc>> {
+        self.caldera.as_ref().filter(|_| self.player == Player::Caldera)
+    }
+
+    // What the header and footer show: the active player's state.
+    pub(crate) fn hud_status(&self) -> &Status {
+        self.active_caldera().map_or(&self.status, |c| &c.status)
+    }
+
+    pub(crate) fn hud_song(&self) -> Option<&(Song, Meta)> {
+        match self.active_caldera() {
+            Some(c) => c.song.as_ref(),
+            None => self.song.as_ref(),
+        }
+    }
+
+    pub(crate) fn hud_queue(&self) -> &Queue {
+        self.active_caldera().map_or(&self.queue, |c| &c.queue)
+    }
+
+    /// Why the active player can't be reached, and its name.
+    pub(crate) fn hud_offline(&self) -> Option<(&'static str, &str)> {
+        match self.active_caldera() {
+            Some(c) => c.offline.as_deref().map(|w| ("Caldera", w)),
+            None => self.offline.as_deref().map(|w| ("MPD", w)),
+        }
+    }
+
+    pub(crate) fn hud_playing(&self) -> bool {
+        self.active_caldera().map_or_else(|| self.is_playing(), Caldera::playing)
+    }
+
+    /// The active player's song, by queue position.
+    pub(crate) fn hud_current_pos(&self) -> Option<usize> {
+        match self.active_caldera() {
+            Some(c) => c.status.song_id.and_then(|id| c.queue.pos_of_id(id)),
+            None => self.current_pos(),
+        }
+    }
+
     /// Forces every image to be re-sent on the next draw. notcurses clears
     /// the screen on a resize, and kitty drops its images with it, even
     /// when the size didn't change and so nothing would be redrawn.
     pub fn forget_images(&mut self) {
         self.art.hide();
         self.preview_art.hide();
+        if let Some(c) = self.caldera.as_mut() {
+            c.art.hide();
+        }
         if let Some(bar) = self.pixel_bar.as_mut() {
             bar.hide();
         }
@@ -266,7 +342,7 @@ impl<'nc> App<'nc> {
         if let Some(step) = self.marquee.next_step() {
             wait = wait.min(step + MARGIN);
         }
-        if self.is_playing() {
+        if self.hud_playing() {
             let into = Duration::from_nanos(self.elapsed().subsec_nanos().into());
             wait = wait.min(Duration::from_secs(1) - into + MARGIN);
         }
@@ -377,6 +453,15 @@ impl<'nc> App<'nc> {
             }
             changed |= self.browser.moved_at.is_none();
         }
+        if let Some(c) = self.caldera.as_mut()
+            && c.drain()
+        {
+            changed = true;
+            // The same files as MPD's, so MPD has their covers; one it
+            // doesn't know just shows none.
+            let file = c.song.as_ref().map(|(s, _)| s.file.clone());
+            let _ = c.art.load(&mut self.conn, file.as_deref());
+        }
         Ok(changed)
     }
 
@@ -470,8 +555,12 @@ impl<'nc> App<'nc> {
         Ok(())
     }
 
-    /// Elapsed time, advanced locally between fetches while playing.
+    /// The active player's elapsed time, advanced locally between fetches
+    /// while playing.
     pub fn elapsed(&self) -> Duration {
+        if let Some(c) = self.active_caldera() {
+            return c.elapsed();
+        }
         let e = match self.status.state {
             State::Play if self.offline.is_none() => self.status.elapsed + self.fetched_at.elapsed(),
             _ => self.status.elapsed,
@@ -521,6 +610,7 @@ impl<'nc> App<'nc> {
                         self.displaced = None;
                         self.mpd("clear")?;
                     }
+                    Prompt::ClearCaldera => self.caldera_clear(),
                 }
             }
             return Ok(true);
@@ -547,6 +637,7 @@ impl<'nc> App<'nc> {
             Tab::Search if self.search.editing => Ctx::Global,
             Tab::Search => Ctx::List,
             Tab::Visualizer => Ctx::List,
+            Tab::Caldera => Ctx::Queue,
         };
         self.pending.push(input);
         let action = match self.cfg.keys.lookup(ctx, &self.pending) {
@@ -629,6 +720,9 @@ impl<'nc> App<'nc> {
                 _ => None,
             },
             Tab::Visualizer => self.song.as_ref().map(|(s, _)| s.file.clone()),
+            Tab::Caldera => {
+                self.caldera.as_ref().and_then(|c| c.queue.selected_first_song().map(|q| c.queue.songs[q].file.clone()))
+            }
         }
     }
 
@@ -643,7 +737,7 @@ impl<'nc> App<'nc> {
                 let file = if action == ShowInfo {
                     self.selected_file()
                 } else {
-                    self.song.as_ref().map(|(s, _)| s.file.clone())
+                    self.hud_song().map(|(s, _)| s.file.clone())
                 };
                 match file {
                     Some(f) => self.overlay = Some(Overlay::info(&mut self.conn, &f)?),
@@ -668,6 +762,12 @@ impl<'nc> App<'nc> {
             return Ok(true);
         }
         if self.tab == Tab::Search && self.act_search(&action)? {
+            return Ok(true);
+        }
+        if self.tab == Tab::Caldera && self.act_caldera_list(&action) {
+            return Ok(true);
+        }
+        if self.active_caldera().is_some() && self.act_caldera_player(&action) {
             return Ok(true);
         }
         if let Some(by) = action.list_step(self.page()) {
@@ -738,15 +838,17 @@ impl<'nc> App<'nc> {
                 self.say(if self.follow { "playback follows the highlight" } else { "playback follows the queue" });
             }
             NextTab | PreviousTab => {
-                let i = TABS.iter().position(|(t, _)| *t == self.tab).unwrap_or(0);
-                let n = TABS.len();
+                let tabs = self.tabs();
+                let i = tabs.iter().position(|(t, _)| *t == self.tab).unwrap_or(0);
+                let n = tabs.len();
                 let i = if action == NextTab { (i + 1) % n } else { (i + n - 1) % n };
-                self.set_tab(TABS[i].0)?;
+                self.set_tab(tabs[i].0)?;
             }
-            SwitchToTab(name) => match TABS.iter().find(|(_, label)| label.eq_ignore_ascii_case(&name)) {
-                Some((t, _)) => self.set_tab(*t)?,
+            SwitchToTab(name) => match self.tabs().into_iter().find(|(_, label)| label.eq_ignore_ascii_case(&name)) {
+                Some((t, _)) => self.set_tab(t)?,
                 None => self.say(format!("no tab named {name:?}")),
             },
+            ToggleTarget => self.toggle_player(),
             // `/` outside Search: go there and type
             EnterSearch => {
                 self.set_tab(Tab::Search)?;
@@ -842,6 +944,11 @@ impl<'nc> App<'nc> {
         if tab == Tab::Directories && !self.browser.is_open() {
             self.browser.open_root(&mut self.conn)?;
         }
+        if tab == Tab::Caldera
+            && let Some(c) = &self.caldera
+        {
+            c.poller.wake();
+        }
         Ok(())
     }
 
@@ -931,6 +1038,10 @@ impl<'nc> App<'nc> {
     /// right away, and says so in the footer.
     fn enqueue(&mut self, items: &[Item], at: Where, play: bool) -> Result<()> {
         if items.is_empty() {
+            return Ok(());
+        }
+        if self.active_caldera().is_some() {
+            self.caldera_enqueue(items, at, play);
             return Ok(());
         }
         // Insert positions are relative to the real order.
@@ -1031,6 +1142,11 @@ impl<'nc> App<'nc> {
                 // Lists scroll the view; the cursor stays put.
                 Tab::Search => self.search.results.scroll_by(wheel, h),
                 Tab::Queue => self.queue.scroll_by(wheel, h),
+                Tab::Caldera => {
+                    if let Some(c) = self.caldera.as_mut() {
+                        c.queue.scroll_by(wheel, h);
+                    }
+                }
                 Tab::Visualizer => {}
             }
             return Ok(());
@@ -1064,15 +1180,39 @@ impl<'nc> App<'nc> {
             Some((_, Target::Tab(t))) => self.set_tab(t)?,
             Some((_, Target::SceneMode(m))) => self.set_scene_mode(m),
             Some((_, Target::SceneColors)) => self.toggle_scene_colors(),
-            Some((_, Target::FoldAll)) => {
-                let all = self.queue.groups.iter().all(|g| self.queue.collapsed.contains(&g.key));
-                self.queue.set_all_collapsed(!all);
+            Some((_, Target::FoldAll(kind))) => {
+                let q = match kind {
+                    List::Caldera => match self.caldera.as_mut() {
+                        Some(c) => &mut c.queue,
+                        None => return Ok(()),
+                    },
+                    _ => &mut self.queue,
+                };
+                let all = q.groups.iter().all(|g| q.collapsed.contains(&g.key));
+                q.set_all_collapsed(!all);
             }
             Some((h, Target::Progress)) => {
-                let d = self.status.duration.as_secs_f64();
+                let d = self.hud_status().duration.as_secs_f64();
                 if d > 0.0 && h.w > 0 {
                     let frac = f64::from(m.x - h.x) / f64::from(h.w);
-                    self.mpd(&format!("seekcur {:.1}", d * frac))?;
+                    if self.active_caldera().is_some() {
+                        self.caldera_seek(Duration::from_secs_f64(d * frac));
+                    } else {
+                        self.mpd(&format!("seekcur {:.1}", d * frac))?;
+                    }
+                }
+            }
+            Some((_, Target::Caret(List::Caldera, g))) => {
+                if let Some(c) = self.caldera.as_mut() {
+                    c.queue.toggle_collapsed(g);
+                }
+            }
+            Some((_, t @ Target::Row(List::Caldera, row))) => {
+                if let Some(c) = self.caldera.as_mut() {
+                    c.queue.select_row(row);
+                }
+                if self.double_click(t) {
+                    self.caldera_jump();
                 }
             }
             Some((_, Target::Mode(mode))) => {
@@ -1105,5 +1245,234 @@ impl<'nc> App<'nc> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Caldera: its tab's keys, the transport keys while it's the active
+/// player, and adds. Failures go to the footer.
+impl<'nc> App<'nc> {
+    /// Switches which player the transport keys, header and adds act on.
+    fn toggle_player(&mut self) {
+        let Some(c) = &self.caldera else { return };
+        c.poller.wake();
+        self.player = match self.player {
+            Player::Mpd => Player::Caldera,
+            Player::Caldera => Player::Mpd,
+        };
+        let name = self.player.name();
+        let saved = crate::config::State::update(|s| s.target = Some(name.to_ascii_lowercase()));
+        self.say(format!("keys and adds go to {name}{saved}"));
+    }
+
+    /// Runs `f` on Caldera, then re-reads its queue; says `f`'s message,
+    /// or what went wrong.
+    fn caldera_run(&mut self, f: impl FnOnce(&mut Caldera<'nc>) -> Result<Option<String>>) {
+        let Some(c) = self.caldera.as_mut() else { return };
+        let done = f(c).and_then(|msg| c.refetch().map(|()| msg));
+        match done {
+            Ok(Some(msg)) => self.say(msg),
+            Ok(None) => {}
+            Err(e) => self.say(format!("Caldera: {e:#}")),
+        }
+    }
+
+    /// A Plex Companion command, unless Caldera is known to be away.
+    fn caldera_command(&mut self, cmd: &str, params: &[(&str, String)]) {
+        let Some(c) = &self.caldera else { return };
+        if let Some(why) = &c.offline {
+            let msg = format!("Caldera unreachable ({why})");
+            self.say(msg);
+            return;
+        }
+        let sent = c.link.command(cmd, params);
+        c.poller.wake();
+        if let Err(e) = sent {
+            self.say(format!("Caldera: {e:#}"));
+        }
+    }
+
+    pub(crate) fn caldera_seek(&mut self, to: Duration) {
+        self.caldera_command("playback/seekTo", &[("offset", to.as_millis().to_string())]);
+    }
+
+    /// Transport keys while Caldera is the active player. False for the
+    /// rest.
+    fn act_caldera_player(&mut self, action: &Action) -> bool {
+        use Action::*;
+        let step = Duration::from_secs(self.cfg.seek_step.into());
+        let Some(c) = self.active_caldera() else { return false };
+        let s = &c.status;
+        let flag = |on: bool, value: &str| if on { "0".to_owned() } else { value.to_owned() };
+        let (cmd, params) = match action {
+            TogglePause => (if s.state == State::Play { "playback/pause" } else { "playback/play" }, vec![]),
+            Stop => ("playback/stop", vec![]),
+            NextTrack => ("playback/skipNext", vec![]),
+            PreviousTrack => ("playback/skipPrevious", vec![]),
+            SeekForward | SeekBack => {
+                let e = c.elapsed();
+                let to = if *action == SeekForward { e + step } else { e.saturating_sub(step) };
+                ("playback/seekTo", vec![("offset", to.as_millis().to_string())])
+            }
+            // MPD's repeat and single map to Caldera's repeat all and one
+            ToggleRepeat => ("playback/setParameters", vec![("repeat", flag(s.repeat, "2"))]),
+            ToggleSingle => ("playback/setParameters", vec![("repeat", flag(s.single, "1"))]),
+            ToggleRandom => ("playback/setParameters", vec![("shuffle", flag(s.random, "1"))]),
+            ToggleConsume => {
+                self.say("Caldera has no consume mode");
+                return true;
+            }
+            VolumeUp | VolumeDown => {
+                self.say("Caldera's volume stays at 100%: turn the amplifier");
+                return true;
+            }
+            ToggleFollow => {
+                self.say("following the highlight is for MPD's queue");
+                return true;
+            }
+            _ => return false,
+        };
+        self.caldera_command(cmd, &params);
+        true
+    }
+
+    /// Caldera-tab keys (the queue's). False for the rest.
+    fn act_caldera_list(&mut self, action: &Action) -> bool {
+        use Action::*;
+        let page = self.page();
+        let Some(c) = self.caldera.as_mut() else { return false };
+        if let Some(by) = action.list_step(page) {
+            c.queue.move_sel(by);
+            return true;
+        }
+        match action {
+            Left => c.queue.collapse_selected(),
+            Right => c.queue.expand_selected(),
+            CollapseAll => c.queue.set_all_collapsed(true),
+            ExpandAll => c.queue.set_all_collapsed(false),
+            Select => c.queue.toggle_mark_selected(),
+            InvertSelection => c.queue.invert_marks(),
+            Close => c.queue.marked.clear(),
+            JumpToCurrent => {
+                if let Some(p) = c.status.song_id.and_then(|id| c.queue.pos_of_id(id)) {
+                    c.queue.sel = c.queue.row_of_song(p);
+                }
+            }
+            Confirm | Play => self.caldera_jump(),
+            Delete => self.caldera_delete(),
+            DeleteAll => self.prompt = Some(Prompt::ClearCaldera),
+            MoveUp | MoveDown => self.caldera_move(*action == MoveUp),
+            PlayNext => self.caldera_play_next(),
+            Shuffle => self.caldera_run(|c| {
+                c.link.shuffle_queue(c.queue_id()?)?;
+                Ok(Some("Caldera's queue shuffled".into()))
+            }),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Plays the song under the Caldera tab's cursor.
+    pub(crate) fn caldera_jump(&mut self) {
+        self.caldera_run(|c| {
+            let Some(id) = c.queue.selected_first_song().and_then(|q| c.queue.songs[q].id) else { return Ok(None) };
+            let key = c.rating_key(id).unwrap_or_default().to_owned();
+            c.link.jump(id, &key)?;
+            Ok(None)
+        });
+    }
+
+    /// Removes the marked songs, or what's under the cursor; never the
+    /// playing one (Caldera would keep playing it anyway).
+    fn caldera_delete(&mut self) {
+        self.caldera_run(|c| {
+            let qid = c.queue_id()?;
+            let q = &mut c.queue;
+            let mut ids: Vec<u32> = if q.marked.is_empty() {
+                q.selected_songs().iter().filter_map(|&i| q.songs[i].id).collect()
+            } else {
+                q.marked.drain().collect()
+            };
+            let playing = c.status.song_id;
+            let kept = ids.iter().any(|&id| Some(id) == playing);
+            ids.retain(|&id| Some(id) != playing);
+            c.link.remove(qid, &ids)?;
+            Ok(kept.then(|| "the playing song stays: skip it first to remove it".into()))
+        });
+    }
+
+    /// Swaps the cursor's song with its neighbour.
+    fn caldera_move(&mut self, up: bool) {
+        self.caldera_run(|c| {
+            let qid = c.queue_id()?;
+            let q = &c.queue;
+            let Some(Row::Song(i)) = q.selected() else { return Ok(None) };
+            let Some(id) = q.songs[i].id else { return Ok(None) };
+            let after = match (up, i) {
+                (true, 0) => return Ok(None),
+                (true, 1) => None,
+                (true, _) => q.songs[i - 2].id,
+                (false, _) => match q.songs.get(i + 1) {
+                    Some(s) => s.id,
+                    None => return Ok(None),
+                },
+            };
+            c.link.reorder(qid, &[(id, after)])?;
+            Ok(None)
+        });
+    }
+
+    /// Moves the marked songs (or the cursor's) to right after the playing
+    /// one, in queue order.
+    fn caldera_play_next(&mut self) {
+        self.caldera_run(|c| {
+            let qid = c.queue_id()?;
+            let Some(cur) = c.status.song_id else { anyhow::bail!("nothing is playing") };
+            let q = &mut c.queue;
+            let picked: Vec<u32> = if q.marked.is_empty() {
+                q.selected_songs().iter().filter_map(|&i| q.songs[i].id).collect()
+            } else {
+                let marked = std::mem::take(&mut q.marked);
+                q.songs.iter().filter_map(|s| s.id).filter(|id| marked.contains(id)).collect()
+            };
+            let mut moves = Vec::new();
+            let mut after = cur;
+            for id in picked.into_iter().filter(|&id| id != cur) {
+                moves.push((id, Some(after)));
+                after = id;
+            }
+            c.link.reorder(qid, &moves)?;
+            let n = moves.len();
+            Ok(Some(format!("playing next on Caldera: {n} song{}", if n == 1 { "" } else { "s" })))
+        });
+    }
+
+    /// Empties Caldera's queue but for the playing song.
+    fn caldera_clear(&mut self) {
+        self.caldera_run(|c| {
+            let qid = c.queue_id()?;
+            let cur = c.status.song_id;
+            let ids: Vec<u32> = c.queue.songs.iter().filter_map(|s| s.id).filter(|&id| Some(id) != cur).collect();
+            c.link.remove(qid, &ids)?;
+            let n = ids.len();
+            let stays = if cur.is_some() { "; the playing song stays" } else { "" };
+            Ok(Some(format!("removed {n} song{}{stays}", if n == 1 { "" } else { "s" })))
+        });
+    }
+
+    /// Adds songs picked in Directories or Search to Caldera's queue.
+    fn caldera_enqueue(&mut self, items: &[Item], at: Where, play: bool) {
+        // the database URI; a file:// fallback isn't in the library
+        let files: Vec<String> =
+            items.iter().filter_map(|i| i.first()).filter(|f| !f.starts_with("file://")).cloned().collect();
+        let outside = items.len() - files.len();
+        self.caldera_run(|c| {
+            let (n, missing) = c.add(&files, at, play)?;
+            let verb = if at == Where::Next { "playing next on Caldera" } else { "queued on Caldera" };
+            let mut msg = format!("{verb}: {n} song{}", if n == 1 { "" } else { "s" });
+            if missing + outside > 0 {
+                msg.push_str(&format!(" ({} not in Plex)", missing + outside));
+            }
+            Ok(Some(msg))
+        });
     }
 }

@@ -13,6 +13,9 @@
 //!
 //! `next`, `prev`, `toggle` and `clear` are the plain controls, for key
 //! bindings elsewhere (yazi's, a compositor's).
+//!
+//! With `[caldera]` enabled, all of these act on the player notmpc's
+//! `ToggleTarget` key last picked (`notmpc target` shows or sets it).
 
 use std::fs;
 use std::io::{IsTerminal, Write};
@@ -23,6 +26,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use crate::caldera::{self, Link, Player};
+use crate::config::{Config, State};
 use crate::enqueue::{Item, Where, enqueue, natural_cmp};
 use crate::mpd::{Conn, Song, Status, Target, quote};
 
@@ -39,6 +44,8 @@ usage: notmpc                      run the player
        notmpc clear                empty the queue
        notmpc albumart [FILE|-]    save the playing song's cover (default: stdout)
                                    exit 2: no cover, 3: nothing playing
+       notmpc target [mpd|caldera] show or set the player add/insert/next/prev/
+                                   toggle/clear act on (with [caldera] enabled)
        notmpc config               print an example config with every setting
        notmpc --help | --version
 
@@ -55,6 +62,7 @@ pub fn dispatch(args: &[String]) -> Option<Result<ExitCode>> {
         "update" => ok(update("update", rest)),
         "rescan" => ok(update("rescan", rest)),
         "next" | "prev" | "toggle" | "clear" => ok(control(args[0].as_str(), rest)),
+        "target" => ok(target(rest)),
         "albumart" => albumart(rest),
         "config" => {
             print!("{}", include_str!("../config.example.toml"));
@@ -109,6 +117,9 @@ fn update(cmd: &str, args: &[String]) -> Result<()> {
 fn control(cmd: &str, args: &[String]) -> Result<()> {
     if !args.is_empty() {
         bail!("usage: notmpc {cmd}");
+    }
+    if let Some(link) = caldera_link()? {
+        return caldera_control(&link, cmd);
     }
     let mut conn = Conn::connect(&Target::from_env())?;
     let cmd = match cmd {
@@ -183,9 +194,79 @@ pub fn run(at: Where, paths: &[String]) -> Result<()> {
             rel.map(str::to_owned).into_iter().chain([format!("file://{}", f.display())]).collect()
         })
         .collect();
+    if let Some(link) = caldera_link()? {
+        return caldera_add(&link, &items, at);
+    }
     let n = enqueue(&mut conn, &items, at)?.len();
     eprintln!("notmpc: queued {n} song{}", if n == 1 { "" } else { "s" });
     Ok(())
+}
+
+/// Caldera's connection when it's the active player; None for MPD.
+fn caldera_link() -> Result<Option<Link>> {
+    let (cfg, _) = Config::load();
+    let caldera = State::load().target.as_deref().and_then(Player::from_name) == Some(Player::Caldera);
+    if !cfg.caldera.enabled || !caldera {
+        return Ok(None);
+    }
+    Link::new(&cfg.caldera).map(Some)
+}
+
+/// `add` / `insert` for Caldera: the files under MPD's music directory,
+/// found in Plex by path.
+fn caldera_add(link: &Link, items: &[Item], at: Where) -> Result<()> {
+    let files: Vec<String> =
+        items.iter().filter_map(|i| i.first()).filter(|f| !f.starts_with("file://")).cloned().collect();
+    let outside = items.len() - files.len();
+    let mut index = caldera::Index::load(link)?;
+    let (keys, missing) = caldera::lookup(link, &mut index, &files)?;
+    let n = link.add(&index.root, &keys, at, false)?.len();
+    let unknown = missing.len() + outside;
+    let note = if unknown > 0 { format!(" ({unknown} not in Plex)") } else { String::new() };
+    eprintln!("notmpc: queued {n} song{} on Caldera{note}", if n == 1 { "" } else { "s" });
+    Ok(())
+}
+
+fn caldera_control(link: &Link, cmd: &str) -> Result<()> {
+    match cmd {
+        "next" => link.command("playback/skipNext", &[]),
+        "prev" => link.command("playback/skipPrevious", &[]),
+        "clear" => {
+            let tl = link.timeline()?;
+            let Some(qid) = tl.queue else { return Ok(()) };
+            let (_, root) = link.music_section()?;
+            let ids: Vec<u32> =
+                link.queue(qid, &root)?.iter().filter_map(|i| i.song.id).filter(|&id| Some(id) != tl.item).collect();
+            link.remove(qid, &ids)
+        }
+        _ => {
+            let playing = link.timeline()?.state == crate::mpd::State::Play;
+            link.command(if playing { "playback/pause" } else { "playback/play" }, &[])
+        }
+    }
+}
+
+/// `target [mpd|caldera]`: prints the active player, or sets it.
+fn target(args: &[String]) -> Result<()> {
+    let (cfg, _) = Config::load();
+    let current = State::load().target.as_deref().and_then(Player::from_name).unwrap_or_default();
+    match args {
+        [] => {
+            let shown = if cfg.caldera.enabled { current } else { Player::Mpd };
+            println!("{}", shown.name().to_ascii_lowercase());
+            Ok(())
+        }
+        [name] => {
+            let Some(p) = Player::from_name(name) else { bail!("usage: notmpc target [mpd|caldera]") };
+            if p == Player::Caldera && !cfg.caldera.enabled {
+                bail!("[caldera] isn't enabled in config.toml");
+            }
+            let saved = State::update(|s| s.target = Some(p.name().to_ascii_lowercase()));
+            eprintln!("notmpc: {}{saved}", p.name());
+            Ok(())
+        }
+        _ => bail!("usage: notmpc target [mpd|caldera]"),
+    }
 }
 
 /// MPD's music directory, canonicalized. Only reported to local clients.
