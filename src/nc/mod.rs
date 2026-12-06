@@ -589,8 +589,10 @@ pub enum Blitter {
 
 /// A plane notmpc created, destroyed on drop.
 ///
-/// notcurses 3.0.8 has no `ncplane_family_destroy`, so drop children before
-/// their parent (declare them first in a struct).
+/// `ncplane_destroy` reparents a plane's children rather than freeing them,
+/// so a child plane is an `OwnedPlane` of its own. Drop children before
+/// their parent (declare them first in a struct) so they never move.
+/// (`ncplane_family_destroy`, notcurses ≥ 3.0.14, would free them twice.)
 pub struct OwnedPlane<'a>(Plane<'a>);
 
 impl<'a> Deref for OwnedPlane<'a> {

@@ -25,7 +25,8 @@ On a stable system, first add `media-sound/notmpc ~amd64` to
 
 ## Building
 
-Needs Rust ≥ 1.88, notcurses ≥ 3.0.8 built with its FFmpeg backend (for
+Needs Rust ≥ 1.88, notcurses ≥ 3.0.8 (3.0.16 or newer recommended: it
+fixes invalid memory reads in input handling) built with its FFmpeg backend (for
 album art), its headers, pkg-config, and clang (for bindgen). MPD ≥ 0.22.4
 sends covers in large chunks; older servers work, just more slowly.
 
@@ -362,7 +363,7 @@ in italics.
 ## Layout
 
 - `build.rs` generates bindings from the system notcurses headers. The
-  `libnotcurses-sys` crate wants notcurses ≥ 3.0.11, newer than Gentoo ships.
+  `libnotcurses-sys` crate wants notcurses ≥ 3.0.11, newer than Gentoo's 3.0.8.
   `wrap_static_fns` turns notcurses' `static inline` API into linkable shims.
 - `src/nc/` is a thin safe wrapper over the calls we use; `nc::sys` is raw.
 - `src/mpd.rs` is a small blocking protocol client. The UI's connection

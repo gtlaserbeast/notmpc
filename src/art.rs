@@ -157,7 +157,7 @@ pub fn decode(data: &[u8], max: u32) -> Option<Visual> {
     Some(v)
 }
 
-/// notcurses 3.0.8 can only decode from a file, so stage the bytes in one.
+/// notcurses can only decode an encoded image from a file, so stage the bytes in one.
 fn decode_file(data: &[u8]) -> Result<Visual> {
     let dir = env::var_os("XDG_RUNTIME_DIR").map_or_else(env::temp_dir, PathBuf::from);
     let path = dir.join(format!("notmpc-{}.cover", std::process::id()));
