@@ -256,6 +256,12 @@ impl<'nc> App<'nc> {
         TABS.iter().copied().filter(|(t, _)| *t != Tab::Caldera || self.caldera.is_some()).collect()
     }
 
+    /// What the current tab shows: the Queue tab shows the active
+    /// player's queue, so it's Caldera's while Caldera is the player.
+    pub(crate) fn view(&self) -> Tab {
+        if self.tab == Tab::Queue && self.active_caldera().is_some() { Tab::Caldera } else { self.tab }
+    }
+
     /// Caldera, when it's the player the keys and header act on.
     pub(crate) fn active_caldera(&self) -> Option<&Caldera<'nc>> {
         self.caldera.as_ref().filter(|_| self.player == Player::Caldera)
@@ -630,7 +636,7 @@ impl<'nc> App<'nc> {
                 Edit::Pass => {}
             }
         }
-        let ctx = match self.tab {
+        let ctx = match self.view() {
             Tab::Queue => Ctx::Queue,
             Tab::Directories => Ctx::List,
             // While typing a query only global keys apply (Tab, ...).
@@ -709,7 +715,7 @@ impl<'nc> App<'nc> {
 
     /// The file under the current tab's cursor, for "song info".
     fn selected_file(&self) -> Option<String> {
-        match self.tab {
+        match self.view() {
             Tab::Queue => self.queue.selected_first_song().map(|q| self.queue.songs[q].file.clone()),
             Tab::Search => {
                 let r = &self.search.results;
@@ -764,7 +770,7 @@ impl<'nc> App<'nc> {
         if self.tab == Tab::Search && self.act_search(&action)? {
             return Ok(true);
         }
-        if self.tab == Tab::Caldera && self.act_caldera_list(&action) {
+        if self.view() == Tab::Caldera && self.act_caldera_list(&action) {
             return Ok(true);
         }
         if self.active_caldera().is_some() && self.act_caldera_player(&action) {
@@ -944,7 +950,7 @@ impl<'nc> App<'nc> {
         if tab == Tab::Directories && !self.browser.is_open() {
             self.browser.open_root(&mut self.conn)?;
         }
-        if tab == Tab::Caldera
+        if self.view() == Tab::Caldera
             && let Some(c) = &self.caldera
         {
             c.poller.wake();
@@ -1137,7 +1143,7 @@ impl<'nc> App<'nc> {
         };
         if wheel != 0 {
             let h = self.list_height;
-            match self.tab {
+            match self.view() {
                 Tab::Directories => self.browser.move_sel(wheel),
                 // Lists scroll the view; the cursor stays put.
                 Tab::Search => self.search.results.scroll_by(wheel, h),

@@ -195,12 +195,13 @@ impl App<'_> {
         if self.tab != Tab::Directories {
             self.preview_art.show(None)?;
         }
-        if self.tab != Tab::Caldera
+        let view = self.view();
+        if view != Tab::Caldera
             && let Some(c) = self.caldera.as_mut()
         {
             c.art.show(None)?;
         }
-        match self.tab {
+        match view {
             Tab::Queue => self.draw_queue_tab(&mut p, body, List::Queue)?,
             Tab::Caldera => {
                 self.art.show(None)?;
@@ -688,7 +689,7 @@ impl App<'_> {
             x = end + GAP;
         }
         // the queue's fold-all button, at the far right
-        let kind = match self.tab {
+        let kind = match self.view() {
             Tab::Queue => Some(List::Queue),
             Tab::Caldera => Some(List::Caldera),
             _ => None,
@@ -1186,7 +1187,7 @@ impl App<'_> {
             Some(m.title.clone() + if m.artist.is_empty() { "" } else { " — " } + &m.artist)
         };
         // marks belong to the list on screen
-        let marked = match (self.tab, &self.caldera) {
+        let marked = match (self.view(), &self.caldera) {
             (Tab::Caldera, Some(c)) => c.queue.marked.len(),
             _ => self.queue.marked.len(),
         };

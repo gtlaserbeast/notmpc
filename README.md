@@ -267,8 +267,10 @@ default; with it off, nothing below appears.
 - **`T` switches the player** the transport keys (`p`, `>`, `<`, `f`/`b`,
   `z` repeat, `v` repeat one, `x` shuffle), the header and the footer act
   on, and where Directories and Search add songs (`a`, `t`, Enter) and
-  `notmpc add`/`insert` send them. The footer shows which:
-  `[Caldera · Playing]`. It's remembered across restarts.
+  `notmpc add`/`insert` send them. The Queue tab follows it too: with
+  Caldera active it shows Caldera's queue, as the Caldera tab does. The
+  footer shows which player is active: `[Caldera · Playing]`. It's
+  remembered across restarts.
 
 Songs are found in Plex by file path: Plex's path minus its library folder
 must be the song's MPD path. notmpc keeps a path → Plex track index in
