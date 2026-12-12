@@ -110,6 +110,8 @@ pub struct Hit {
 pub enum Prompt {
     ClearQueue,
     ClearCaldera,
+    /// Replace Caldera's queue with MPD's.
+    SendToCaldera,
 }
 
 pub struct App<'nc> {
@@ -617,6 +619,7 @@ impl<'nc> App<'nc> {
                         self.mpd("clear")?;
                     }
                     Prompt::ClearCaldera => self.caldera_clear(),
+                    Prompt::SendToCaldera => self.send_to_caldera()?,
                 }
             }
             return Ok(true);
@@ -855,6 +858,11 @@ impl<'nc> App<'nc> {
                 None => self.say(format!("no tab named {name:?}")),
             },
             ToggleTarget => self.toggle_player(),
+            SendToCaldera => match &self.caldera {
+                None => self.say("Caldera isn't enabled"),
+                Some(_) if self.queue.songs.is_empty() => self.say("MPD's queue is empty"),
+                Some(_) => self.prompt = Some(Prompt::SendToCaldera),
+            },
             // `/` outside Search: go there and type
             EnterSearch => {
                 self.set_tab(Tab::Search)?;
@@ -1268,6 +1276,43 @@ impl<'nc> App<'nc> {
         let name = self.player.name();
         let saved = crate::config::State::update(|s| s.target = Some(name.to_ascii_lowercase()));
         self.say(format!("keys and adds go to {name}{saved}"));
+    }
+
+    /// Replaces Caldera's queue with MPD's, starting where MPD is (same
+    /// song, same point in it), then pauses MPD and makes Caldera the
+    /// active player.
+    fn send_to_caldera(&mut self) -> Result<()> {
+        let Some(c) = self.caldera.as_mut() else { return Ok(()) };
+        let files: Vec<String> = self.queue.songs.iter().map(|s| s.file.clone()).collect();
+        let s = &self.status;
+        let elapsed = match s.state {
+            State::Play => s.elapsed + self.fetched_at.elapsed(),
+            _ => s.elapsed,
+        };
+        let current = s.song_pos.filter(|_| s.state != State::Stop);
+        let elapsed = if s.duration.is_zero() { elapsed } else { elapsed.min(s.duration) };
+        let sent = c.handoff(&files, current, elapsed).and_then(|r| c.refetch().map(|()| r));
+        let (n, missing) = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                self.say(format!("Caldera: {e:#}"));
+                return Ok(());
+            }
+        };
+        if self.status.state == State::Play {
+            self.mpd("pause 1")?;
+        }
+        let mut msg = format!("sent {n} song{} to Caldera", if n == 1 { "" } else { "s" });
+        if missing > 0 {
+            msg.push_str(&format!(" ({missing} not in Plex)"));
+        }
+        if self.player != Player::Caldera {
+            self.player = Player::Caldera;
+            msg.push_str(&crate::config::State::update(|s| s.target = Some("caldera".into())));
+            msg.push_str("; keys and adds go to Caldera");
+        }
+        self.say(msg);
+        Ok(())
     }
 
     /// Runs `f` on Caldera, then re-reads its queue; says `f`'s message,

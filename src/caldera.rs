@@ -280,23 +280,35 @@ impl Link {
         // Only a missing queue is replaced: "stopped" also shows briefly
         // between songs, and must not cost the queue.
         let Some(qid) = tl.queue else {
-            return self.start(root, &machine, &keys);
+            let items = self.start(root, &machine, &keys, 0, Duration::ZERO)?;
+            return Ok(items.iter().filter_map(|i| i.song.id).collect());
         };
         let play = play || tl.state == State::Stop;
+        let (fresh, after) = self.put(qid, root, &machine, &keys, at)?;
+        self.command("playback/refreshPlayQueue", &[("playQueueID", qid.to_string())])?;
+        if play && let Some(&first) = fresh.first() {
+            let key = after.iter().find(|i| i.song.id == Some(first)).map(|i| i.rating_key.clone());
+            self.jump(qid, first, key.as_deref().unwrap_or_default())?;
+        }
+        Ok(fresh)
+    }
+
+    /// PUTs `keys` onto queue `qid`, `at` the end or next, in order.
+    /// Returns the new entries' ids, in order, and the queue after.
+    fn put(&self, qid: u64, root: &str, machine: &str, keys: &[&str], at: Where) -> Result<(Vec<u32>, Vec<Item>)> {
         let before: Vec<u32> = self.queue(qid, root)?.iter().filter_map(|i| i.song.id).collect();
         let batches: Vec<&[&str]> = keys.chunks(ADD_BATCH).collect();
         // `next` inserts right after the current song, so later batches go first.
         let order: Vec<&[&str]> = if at == Where::Next { batches.into_iter().rev().collect() } else { batches };
         for batch in order {
-            let mut params = vec![("uri", Self::uri(&machine, batch))];
+            let mut params = vec![("uri", Self::uri(machine, batch))];
             if at == Where::Next {
                 params.push(("next", "1".into()));
             }
             self.pms("PUT", &with_query(&format!("/playQueues/{qid}"), &params), TIMEOUT)?;
         }
-        let after = self.queue(qid, root)?;
-        let ids: Vec<u32> = after.iter().filter_map(|i| i.song.id).collect();
-        let fresh: Vec<u32> = ids.iter().copied().filter(|id| !before.contains(id)).collect();
+        let mut after = self.queue(qid, root)?;
+        let fresh: Vec<u32> = after.iter().filter_map(|i| i.song.id).filter(|id| !before.contains(id)).collect();
         if at == Where::End {
             // Plex puts added songs after the current one ("Up Next");
             // move them to the real end, in order.
@@ -307,33 +319,42 @@ impl Link {
                 }
                 last = Some(id);
             }
+            after = self.queue(qid, root)?;
         }
-        self.command("playback/refreshPlayQueue", &[("playQueueID", qid.to_string())])?;
-        if play && let Some(&first) = fresh.first() {
-            let key = after.iter().find(|i| i.song.id == Some(first)).map(|i| i.rating_key.clone());
-            self.jump(qid, first, key.as_deref().unwrap_or_default())?;
-        }
-        Ok(fresh)
+        Ok((fresh, after))
     }
 
-    /// A new queue of `keys`, playing from the first.
-    fn start(&self, root: &str, machine: &str, keys: &[&str]) -> Result<Vec<u32>> {
-        let mut batches = keys.chunks(ADD_BATCH);
-        let first = batches.next().unwrap_or_default();
+    /// A new queue of `keys`, in order, playing entry `from` (or the
+    /// first) from `offset` in. Returns its entries.
+    fn start(&self, root: &str, machine: &str, keys: &[&str], from: usize, offset: Duration) -> Result<Vec<Item>> {
+        let (first, rest) = keys.split_at(keys.len().min(ADD_BATCH));
         let path = with_query(
             "/playQueues",
             &[("type", "audio".into()), ("uri", Self::uri(machine, first)), ("own", "1".into())],
         );
         let mc = self.pms_json("POST", &path)?;
         let qid = num_of(&mc, "playQueueID").ok_or_else(|| anyhow!("Plex didn't make a play queue"))?;
-        for batch in batches {
-            let path = with_query(&format!("/playQueues/{qid}"), &[("uri", Self::uri(machine, batch))]);
-            self.pms("PUT", &path, TIMEOUT)?;
+        let items =
+            if rest.is_empty() { self.queue(qid, root)? } else { self.put(qid, root, machine, rest, Where::End)?.1 };
+        let (from, start) = match items.get(from) {
+            Some(i) => (from, i),
+            None => (0, items.first().ok_or_else(|| anyhow!("the new play queue is empty"))?),
+        };
+        // past the first entries, have Caldera load the part around it
+        let center = start.song.id.filter(|_| from > 0);
+        self.play_media(machine, qid, &format!("/library/metadata/{}", start.rating_key), center, offset)?;
+        Ok(items)
+    }
+
+    /// Replaces Caldera's queue with `keys`, in order, playing entry
+    /// `from` from `offset` in. Returns how many it holds.
+    pub fn replace(&self, root: &str, keys: &[String], from: usize, offset: Duration) -> Result<usize> {
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if keys.is_empty() {
+            bail!("none of those songs are in Plex");
         }
-        let items = self.queue(qid, root)?;
-        let first = items.first().ok_or_else(|| anyhow!("the new play queue is empty"))?;
-        self.play_media(machine, qid, &format!("/library/metadata/{}", first.rating_key), None)?;
-        Ok(items.iter().filter_map(|i| i.song.id).collect())
+        let machine = self.machine_id()?;
+        Ok(self.start(root, &machine, &keys, from, offset)?.len())
     }
 
     pub fn remove(&self, qid: u64, ids: &[u32]) -> Result<()> {
@@ -379,12 +400,12 @@ impl Link {
             }
         }
         let machine = self.machine_id()?;
-        self.play_media(&machine, qid, &key, Some(id))
+        self.play_media(&machine, qid, &key, Some(id), Duration::ZERO)
     }
 
     /// Has Caldera play queue `qid` from track `key`; `center` picks the
     /// part of the queue it loads (the entry to start from).
-    fn play_media(&self, machine: &str, qid: u64, key: &str, center: Option<u32>) -> Result<()> {
+    fn play_media(&self, machine: &str, qid: u64, key: &str, center: Option<u32>, offset: Duration) -> Result<()> {
         let mut container = format!("/playQueues/{qid}?own=1");
         if let Some(c) = center {
             container.push_str(&format!("&window={JUMP_WINDOW}&center={c}"));
@@ -393,7 +414,7 @@ impl Link {
             "playback/playMedia",
             &[
                 ("key", key.to_owned()),
-                ("offset", "0".into()),
+                ("offset", offset.as_millis().to_string()),
                 ("machineIdentifier", machine.to_owned()),
                 ("address", self.pms.host.clone()),
                 ("port", self.pms.port.to_string()),
@@ -664,6 +685,47 @@ pub fn lookup(link: &Link, index: &mut Index, files: &[String]) -> Result<(Vec<S
     Ok((keys, missing))
 }
 
+/// For a handoff: the Plex keys of MPD's queue `files`, in order, and
+/// where in them to start: the song at `current` (true: that very song,
+/// so its position carries over), else the next one Plex has. Songs
+/// Plex lacks are left out and counted.
+pub fn handoff_plan(index: &Index, files: &[String], current: Option<usize>) -> (Vec<String>, usize, bool, usize) {
+    let (mut keys, mut from, mut same, mut missing) = (Vec::new(), None, false, 0);
+    for (i, f) in files.iter().enumerate() {
+        let Some(k) = index.get(f) else {
+            missing += 1;
+            continue;
+        };
+        if from.is_none() && current.is_some_and(|c| i >= c) {
+            from = Some(keys.len());
+            same = current == Some(i);
+        }
+        keys.push(k.to_owned());
+    }
+    (keys, from.unwrap_or(0), same, missing)
+}
+
+/// Brings MPD's queue (`files`, playing `current` at `elapsed`) to
+/// Caldera, replacing its queue. Returns (songs sent, not in Plex).
+pub fn handoff(
+    link: &Link,
+    index: &mut Index,
+    files: &[String],
+    current: Option<usize>,
+    elapsed: Duration,
+) -> Result<(usize, usize)> {
+    if files.is_empty() {
+        bail!("MPD's queue is empty");
+    }
+    if files.iter().any(|f| index.get(f).is_none()) {
+        index.update(link)?;
+    }
+    let (keys, from, same, missing) = handoff_plan(index, files, current);
+    let offset = if same { elapsed } else { Duration::ZERO };
+    let n = link.replace(&index.root, &keys, from, offset)?;
+    Ok((n, missing))
+}
+
 /// What the poller reports.
 pub enum Event {
     Timeline(Timeline),
@@ -931,6 +993,17 @@ impl<'nc> Caldera<'nc> {
         }
     }
 
+    /// Replaces Caldera's queue with MPD's (see [`handoff`]).
+    pub fn handoff(&mut self, files: &[String], current: Option<usize>, elapsed: Duration) -> Result<(usize, usize)> {
+        let mut guard = self.index.lock().map_err(|_| anyhow!("index lock"))?;
+        let index = match &mut *guard {
+            IndexState::Ready(i) => i,
+            IndexState::Loading => bail!("the Plex track list is still loading; try again in a few seconds"),
+            IndexState::Failed(why) => bail!("no Plex track list ({why})"),
+        };
+        handoff(&self.link, index, files, current, elapsed)
+    }
+
     /// Adds MPD paths to Caldera's queue. Returns (added, not in Plex).
     pub fn add(&mut self, files: &[String], at: Where, play: bool) -> Result<(usize, usize)> {
         let mut guard = self.index.lock().map_err(|_| anyhow!("index lock"))?;
@@ -967,6 +1040,29 @@ pub fn expand_home(p: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_a_handoff() {
+        let tracks = [("a.flac", "1"), ("b.flac", "2"), ("d.flac", "4")];
+        let index = Index {
+            server: String::new(),
+            section: String::new(),
+            root: String::new(),
+            synced: 0,
+            tracks: tracks.iter().map(|(f, k)| ((*f).to_owned(), (*k).to_owned())).collect(),
+        };
+        let files: Vec<String> = ["a.flac", "b.flac", "c.flac", "d.flac"].iter().map(|f| (*f).to_owned()).collect();
+        let keys = |v: &[&str]| v.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        // playing b: start there, position carries over; c isn't in Plex
+        assert_eq!(handoff_plan(&index, &files, Some(1)), (keys(&["1", "2", "4"]), 1, true, 1));
+        // playing c (not in Plex): start at d, from its beginning
+        assert_eq!(handoff_plan(&index, &files, Some(2)), (keys(&["1", "2", "4"]), 2, false, 1));
+        // stopped: from the top
+        assert_eq!(handoff_plan(&index, &files, None), (keys(&["1", "2", "4"]), 0, false, 1));
+        // past the last song Plex has: from the top
+        let tail: Vec<String> = ["a.flac", "c.flac"].iter().map(|f| (*f).to_owned()).collect();
+        assert_eq!(handoff_plan(&index, &tail, Some(1)), (keys(&["1"]), 0, false, 1));
+    }
 
     #[test]
     fn reads_a_timeline() {

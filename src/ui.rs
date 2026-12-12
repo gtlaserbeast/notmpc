@@ -1197,6 +1197,12 @@ impl App<'_> {
             vec![("Clear the whole queue? (y/N)".to_owned(), t.current)]
         } else if let Some(Prompt::ClearCaldera) = self.prompt {
             vec![("Clear Caldera's queue (the playing song stays)? (y/N)".to_owned(), t.current)]
+        } else if let Some(Prompt::SendToCaldera) = self.prompt {
+            let n = self.queue.songs.len();
+            vec![(
+                format!("Replace Caldera's queue with MPD's {n} song{}? (y/N)", if n == 1 { "" } else { "s" }),
+                t.current,
+            )]
         } else if !self.pending.is_empty() {
             vec![(format!("{}…", self.pending.iter().map(key_name).collect::<String>()), t.group_header)]
         } else if let Some(m) = self.current_message() {

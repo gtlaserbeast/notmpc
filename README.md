@@ -271,6 +271,12 @@ default; with it off, nothing below appears.
   Caldera active it shows Caldera's queue, as the Caldera tab does. The
   footer shows which player is active: `[Caldera · Playing]`. It's
   remembered across restarts.
+- **`gc` sends MPD's queue to Caldera** (after a y/N prompt), for taking
+  a playlist from the desk to the living room: Caldera's queue is
+  replaced by MPD's, in order, and carries on from MPD's song at the same
+  point in it; MPD pauses and Caldera becomes the active player. Songs
+  Plex doesn't have are left out (the footer says how many).
+  `notmpc handoff` does the same from a shell, without asking.
 
 Songs are found in Plex by file path: Plex's path minus its library folder
 must be the song's MPD path. notmpc keeps a path → Plex track index in
@@ -321,6 +327,9 @@ Visualizer tab on 4 (`h` / `l` change its mode, `Space` its colours).
 | F                            | playback follows cursor (see below)        |
 | C-u / C-U                    | update / rescan (C-u is half-page in lists) |
 | ?, oI, oi, oo, op            | help, playing / selected song info, outputs, decoders |
+| 5                            | Caldera tab (with [Caldera](#caldera) on)  |
+| T                            | switch player: MPD / Caldera               |
+| gc                           | send MPD's queue to Caldera (asks first)   |
 | q                            | quit                                       |
 | j / k, ↓ / ↑                 | move                                       |
 | C-d / C-u, C-f / C-b         | half page / page                           |

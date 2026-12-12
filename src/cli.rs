@@ -46,6 +46,9 @@ usage: notmpc                      run the player
                                    exit 2: no cover, 3: nothing playing
        notmpc target [mpd|caldera] show or set the player add/insert/next/prev/
                                    toggle/clear act on (with [caldera] enabled)
+       notmpc handoff              replace Caldera's queue with MPD's, carry on
+                                   from MPD's song and position, pause MPD and
+                                   make Caldera the target
        notmpc config               print an example config with every setting
        notmpc --help | --version
 
@@ -63,6 +66,7 @@ pub fn dispatch(args: &[String]) -> Option<Result<ExitCode>> {
         "rescan" => ok(update("rescan", rest)),
         "next" | "prev" | "toggle" | "clear" => ok(control(args[0].as_str(), rest)),
         "target" => ok(target(rest)),
+        "handoff" => ok(handoff(rest)),
         "albumart" => albumart(rest),
         "config" => {
             print!("{}", include_str!("../config.example.toml"));
@@ -244,6 +248,32 @@ fn caldera_control(link: &Link, cmd: &str) -> Result<()> {
             link.command(if playing { "playback/pause" } else { "playback/play" }, &[])
         }
     }
+}
+
+/// `handoff`: MPD's queue to Caldera, from where MPD is; then MPD
+/// pauses and Caldera becomes the target.
+fn handoff(args: &[String]) -> Result<()> {
+    if !args.is_empty() {
+        bail!("usage: notmpc handoff");
+    }
+    let (cfg, _) = Config::load();
+    if !cfg.caldera.enabled {
+        bail!("[caldera] isn't enabled in config.toml");
+    }
+    let link = Link::new(&cfg.caldera)?;
+    let mut conn = Conn::connect(&Target::from_env())?;
+    let files: Vec<String> = Song::parse_list(&conn.command("playlistinfo")?).into_iter().map(|s| s.file).collect();
+    let status = Status::parse(&conn.command("status")?);
+    let current = status.song_pos.filter(|_| status.state != crate::mpd::State::Stop);
+    let mut index = caldera::Index::load(&link)?;
+    let (n, missing) = caldera::handoff(&link, &mut index, &files, current, status.elapsed)?;
+    if status.state == crate::mpd::State::Play {
+        conn.command("pause 1")?;
+    }
+    let saved = State::update(|s| s.target = Some("caldera".into()));
+    let note = if missing > 0 { format!(" ({missing} not in Plex)") } else { String::new() };
+    eprintln!("notmpc: sent {n} song{} to Caldera{note}; target: Caldera{saved}", if n == 1 { "" } else { "s" });
+    Ok(())
 }
 
 /// `target [mpd|caldera]`: prints the active player, or sets it.

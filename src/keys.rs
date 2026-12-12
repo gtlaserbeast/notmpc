@@ -49,6 +49,9 @@ pub enum Action {
     /// notmpc: switch the transport keys, header and adds between MPD and
     /// Caldera (with `[caldera]` enabled).
     ToggleTarget,
+    /// notmpc: replace Caldera's queue with MPD's and carry on playing
+    /// there (with `[caldera]` enabled).
+    SendToCaldera,
     // navigation
     Up,
     Down,
@@ -159,6 +162,7 @@ impl FromStr for Action {
             "VisualizerDelayDown" => VisualizerDelayDown,
             "VisualizerDelayUp" => VisualizerDelayUp,
             "ToggleTarget" => ToggleTarget,
+            "SendToCaldera" => SendToCaldera,
             "AddRandom" => AddRandom,
             "CommandMode" => CommandMode,
             "Up" => Up,
@@ -347,7 +351,7 @@ impl Keymap {
     /// Removes every binding to the Caldera tab and the player switch.
     pub fn drop_caldera(&mut self) {
         let caldera = |a: &Action| match a {
-            Action::ToggleTarget => true,
+            Action::ToggleTarget | Action::SendToCaldera => true,
             Action::SwitchToTab(t) => t.eq_ignore_ascii_case("caldera"),
             _ => false,
         };
@@ -423,6 +427,7 @@ const DEFAULTS: &[(&str, &[(&str, &str)])] = &[
             // notmpc, with [caldera] enabled (dropped otherwise)
             ("5", r#"SwitchToTab("Caldera")"#),
             ("T", "ToggleTarget"),
+            ("gc", "SendToCaldera"),
         ],
     ),
     (
